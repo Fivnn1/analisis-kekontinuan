@@ -9,8 +9,14 @@ import io
 import math
 import re
 from dataclasses import dataclass
+from typing import Any
 
 import numpy as np
+
+try:
+    import sympy as sp
+except ImportError:  # pragma: no cover - optional fallback when sympy is absent
+    sp = None
 
 TOL_REL = 1e-9
 TOL_ABS = 1e-9
@@ -1297,6 +1303,733 @@ def build_approach_table(
     )
 
 
+def _ast_to_sympy(node: ast.AST, x_sym: Any) -> Any:
+    """Convert a validated AST expression into a SymPy expression without using sympify on raw text."""
+    assert sp is not None
+    if isinstance(node, ast.Expression):
+        return _ast_to_sympy(node.body, x_sym)
+    if isinstance(node, ast.Constant) and isinstance(node.value, (int, float)):
+        val = float(node.value)
+        if math.isclose(val, round(val), rel_tol=0.0, abs_tol=1e-12):
+            return sp.Integer(int(round(val)))
+        rat = sp.Rational(str(node.value))
+        if rat.q <= 10**6:
+            return rat
+        return sp.nsimplify(val, rational=True, tolerance=1e-9)
+    if isinstance(node, ast.Name):
+        low = node.id.lower()
+        if low == "x":
+            return x_sym
+        if low == "pi":
+            return sp.pi
+        if low == "e":
+            return sp.E
+        raise ValueError(f"Simbol tidak dikenali: {node.id}")
+    if isinstance(node, ast.UnaryOp):
+        inner = _ast_to_sympy(node.operand, x_sym)
+        if isinstance(node.op, ast.USub):
+            return -inner
+        return inner
+    if isinstance(node, ast.BinOp):
+        left = _ast_to_sympy(node.left, x_sym)
+        right = _ast_to_sympy(node.right, x_sym)
+        if isinstance(node.op, ast.Add):
+            return left + right
+        if isinstance(node.op, ast.Sub):
+            return left - right
+        if isinstance(node.op, ast.Mult):
+            return left * right
+        if isinstance(node.op, ast.Div):
+            return left / right
+        if isinstance(node.op, ast.Pow):
+            return left**right
+    if isinstance(node, ast.Call) and isinstance(node.func, ast.Name):
+        fn = node.func.id.lower()
+        args = [_ast_to_sympy(arg, x_sym) for arg in node.args]
+        if fn == "sqrt" or (fn == "akar" and len(args) == 1):
+            return sp.sqrt(args[0])
+        if fn == "cbrt":
+            return sp.root(args[0], 3)
+        if fn in {"akar", "root"}:
+            if args[1] == 2:
+                return sp.sqrt(args[0])
+            return sp.root(args[0], args[1])
+        if fn == "abs":
+            return sp.Abs(args[0])
+        if fn == "sin":
+            return sp.sin(args[0])
+        if fn == "cos":
+            return sp.cos(args[0])
+        if fn == "tan":
+            return sp.tan(args[0])
+        if fn == "exp":
+            return sp.exp(args[0])
+        if fn == "ln":
+            return sp.log(args[0])
+        if fn == "log":
+            return sp.log(args[0], 10)
+    raise ValueError("Node AST tidak dapat dikonversi ke SymPy.")
+
+
+def _sympy_to_latex(expr: Any) -> str:
+    assert sp is not None
+    return sp.latex(expr, ln_notation=True)
+
+
+def _sympy_wrap_mul(expr: Any) -> str:
+    assert sp is not None
+    latex_s = _sympy_to_latex(expr)
+    if isinstance(expr, sp.Add):
+        return rf"\left({latex_s}\right)"
+    return latex_s
+
+
+def _format_product_latex(left: Any, right: Any) -> str:
+    assert sp is not None
+    if left == 1:
+        return _sympy_to_latex(right)
+    if right == 1:
+        return _sympy_to_latex(left)
+    if left == -1:
+        return f"-{_sympy_wrap_mul(right)}"
+    return f"{_sympy_wrap_mul(left)} {_sympy_wrap_mul(right)}"
+
+
+def _format_fraction_latex(num: Any, den: Any) -> str:
+    assert sp is not None
+    if den == 1:
+        return _sympy_to_latex(num)
+    return rf"\frac{{{_sympy_to_latex(num)}}}{{{_sympy_to_latex(den)}}}"
+
+
+def _sympy_eval_at(expr: Any, x_sym: Any, a_sym: Any, a_val: float) -> tuple[Any, float | None]:
+    """Evaluate a SymPy expression at x = a safely; return (exact_expr, finite_real_float_or_None)."""
+    assert sp is not None
+    try:
+        exact = expr.subs(x_sym, a_sym)
+        if exact.has(sp.zoo, sp.oo, -sp.oo, sp.nan):
+            return exact, None
+        cval = complex(exact.evalf())
+        if abs(cval.imag) > 1e-7 or not math.isfinite(cval.real):
+            return exact, None
+        return exact, normalize_zero(float(cval.real))
+    except (ZeroDivisionError, TypeError, ValueError, OverflowError):
+        return None, None
+
+
+def _substitute_sympy_to_latex(
+    expr: Any, x_sym: Any, a_ast: ast.Expression, a_sym: Any
+) -> str:
+    """Substitute x -> a into a SymPy expression while keeping the arithmetic uncollapsed."""
+    assert sp is not None
+    if x_sym not in expr.free_symbols:
+        return _sympy_to_latex(expr)
+    expr_str = str(expr)
+    expr_str = expr_str.replace("Abs(", "abs(")
+    expr_str = re.sub(r"\blog\(", "ln(", expr_str)
+    expr_str = re.sub(r"\bE\b", "e", expr_str)
+    try:
+        parsed_ast = ast.parse(expr_str, mode="eval")
+        _validate_ast_structure(parsed_ast, allow_x=True)
+        return _substitute_ast_to_latex(parsed_ast, a_ast)
+    except Exception:
+        return _sympy_to_latex(sp.simplify(expr.subs(x_sym, a_sym)))
+
+
+def _format_exact_and_decimal_latex(exact_val: Any, num_val: float) -> str:
+    """Format final limit value cleanly, showing exact fraction/radical alongside decimal when helpful."""
+    assert sp is not None
+    num_str = format_number(num_val)
+    if math.isclose(num_val, round(num_val), rel_tol=0.0, abs_tol=1e-9):
+        return num_str
+
+    try:
+        exact_clean = sp.simplify(exact_val)
+    except Exception:
+        exact_clean = exact_val
+
+    if isinstance(exact_clean, sp.Float):
+        return num_str
+
+    exact_latex = _sympy_to_latex(exact_clean)
+    if isinstance(exact_clean, sp.Rational):
+        try:
+            if sp.Rational(num_str) == exact_clean:
+                return f"{exact_latex} = {num_str}"
+        except Exception:
+            pass
+        return rf"{exact_latex} \approx {num_str}"
+
+    if exact_latex == num_str:
+        return num_str
+    return rf"{exact_latex} \approx {num_str}"
+
+
+def _count_sqrt_atoms(expr: Any) -> int:
+    assert sp is not None
+    return sum(
+        1
+        for atom in expr.atoms(sp.Pow)
+        if atom.exp in (sp.Rational(1, 2), sp.Rational(-1, 2))
+    )
+
+
+def _extract_sqrt_binomial(
+    expr: Any, x_sym: Any, a_sym: Any
+) -> tuple[Any, Any, Any, Any, Any] | None:
+    """Detect binomial containing square root(s) suitable for conjugate multiplication.
+
+    Returns (rest_factor, A, B, conjugate, rationalized_expr) where expr = rest_factor * (A - B),
+    conjugate = A + B, and rationalized_expr = rest_factor * expand(A**2 - B**2).
+    """
+    assert sp is not None
+    rest_factor = sp.Integer(1)
+    target = expr
+
+    if isinstance(expr, sp.Mul):
+        sqrt_adds = [
+            arg
+            for arg in expr.args
+            if isinstance(arg, sp.Add) and _count_sqrt_atoms(arg) > 0
+        ]
+        if len(sqrt_adds) == 1:
+            target = sqrt_adds[0]
+            other_args = [arg for arg in expr.args if arg is not target]
+            rest_factor = sp.Mul(*other_args) if other_args else sp.Integer(1)
+        else:
+            expanded = sp.expand(expr)
+            if isinstance(expanded, sp.Add) and _count_sqrt_atoms(expanded) > 0:
+                target = expanded
+            else:
+                return None
+
+    if not isinstance(target, sp.Add):
+        return None
+
+    sqrt_terms = [t for t in target.args if _count_sqrt_atoms(t) > 0]
+    non_sqrt_terms = [t for t in target.args if _count_sqrt_atoms(t) == 0]
+
+    if len(sqrt_terms) == 1 and len(non_sqrt_terms) >= 1:
+        p_term = sqrt_terms[0]
+        q_term = sp.Add(*non_sqrt_terms)
+    elif len(sqrt_terms) == 2 and len(non_sqrt_terms) == 0:
+        p_term = sqrt_terms[0]
+        q_term = sqrt_terms[1]
+    else:
+        return None
+
+    _, p_val = _sympy_eval_at(p_term, x_sym, a_sym, 0.0)
+    _, q_val = _sympy_eval_at(q_term, x_sym, a_sym, 0.0)
+    if p_val is None or q_val is None or abs(p_val) < 1e-9:
+        return None
+
+    if p_val >= 0:
+        a_part, b_part = p_term, -q_term
+    else:
+        a_part, b_part = q_term, -p_term
+
+    conj = a_part + b_part
+    _, conj_val = _sympy_eval_at(conj, x_sym, a_sym, 0.0)
+    if conj_val is None or abs(conj_val) < 1e-9:
+        return None
+
+    rationalized_bin = sp.expand(a_part**2 - b_part**2)
+    if _count_sqrt_atoms(rationalized_bin) >= _count_sqrt_atoms(target):
+        return None
+
+    rationalized_expr = sp.expand(rest_factor * rationalized_bin) if rest_factor != 1 else rationalized_bin
+    return rest_factor, a_part, b_part, conj, rationalized_expr
+
+
+def _factor_expr(expr: Any, x_sym: Any, a_sym: Any) -> Any:
+    """Factor polynomial/rational expression cleanly, supporting irrational roots if a is algebraic."""
+    assert sp is not None
+    try:
+        factored = sp.factor(expr)
+        if (
+            a_sym.is_algebraic
+            and not a_sym.is_rational
+            and expr.is_polynomial(x_sym)
+            and math.isclose(
+                abs(complex(expr.subs(x_sym, a_sym).evalf())), 0.0, abs_tol=1e-9
+            )
+        ):
+            _, f_at_a = _sympy_eval_at(factored, x_sym, a_sym, 0.0)
+            if factored == expr or (f_at_a is not None and abs(f_at_a) < 1e-9):
+                ext_factored = sp.factor(expr, extension=[a_sym])
+                if ext_factored != expr:
+                    return ext_factored
+        return factored
+    except Exception:
+        return expr
+
+
+def _resolve_abs_for_side(
+    expr: Any, x_sym: Any, a_val: float, side: str
+) -> tuple[Any, bool]:
+    """Replace Abs(u) with +u or -u on the left/right side of x = a when unambiguous."""
+    assert sp is not None
+    abs_atoms = list(expr.atoms(sp.Abs))
+    if not abs_atoms:
+        return expr, False
+
+    sign = -1.0 if side == "left" else 1.0
+    sample_x = a_val + sign * 1e-4
+    resolved = expr
+    changed = False
+    for atom in abs_atoms:
+        inner = atom.args[0]
+        try:
+            cval = complex(inner.subs(x_sym, sample_x).evalf())
+            if abs(cval.imag) <= 1e-9 and abs(cval.real) > 1e-12:
+                replacement = inner if cval.real > 0 else -inner
+                resolved = resolved.subs(atom, replacement)
+                changed = True
+        except Exception:
+            continue
+    return resolved, changed
+
+
+def _extract_num_den(
+    func_tree: ast.Expression, a_ast: ast.Expression, x_sym: Any
+) -> tuple[Any, Any, str, str, str, str]:
+    """Extract numerator/denominator SymPy expressions plus original & substituted LaTeX."""
+    assert sp is not None
+    body = func_tree.body
+    if isinstance(body, ast.BinOp) and isinstance(body.op, ast.Div):
+        num_ast = ast.Expression(body=body.left)
+        den_ast = ast.Expression(body=body.right)
+        num_sym = _ast_to_sympy(body.left, x_sym)
+        den_sym = _ast_to_sympy(body.right, x_sym)
+        orig_num_latex = _ast_to_latex(body.left)
+        orig_den_latex = _ast_to_latex(body.right)
+        sub_num_latex = _substitute_ast_to_latex(num_ast, a_ast)
+        sub_den_latex = _substitute_ast_to_latex(den_ast, a_ast)
+        return num_sym, den_sym, orig_num_latex, orig_den_latex, sub_num_latex, sub_den_latex
+
+    expr_sym = _ast_to_sympy(func_tree, x_sym)
+    num_sym, den_sym = sp.fraction(sp.together(expr_sym))
+    a_sym = _ast_to_sympy(a_ast, x_sym)
+    return (
+        num_sym,
+        den_sym,
+        _sympy_to_latex(num_sym),
+        _sympy_to_latex(den_sym),
+        _substitute_sympy_to_latex(num_sym, x_sym, a_ast, a_sym),
+        _substitute_sympy_to_latex(den_sym, x_sym, a_ast, a_sym),
+    )
+
+
+def _build_fa_step_details(
+    right_tree: ast.Expression,
+    a_ast: ast.Expression,
+    a_val: float,
+    a_latex: str,
+    f_a: float | None,
+) -> dict[str, Any]:
+    """Build step 1 LaTeX and method metadata for evaluating f(a) via the right branch."""
+    fa_sub = _substitute_ast_to_latex(right_tree, a_ast)
+    if f_a is not None:
+        fa_str = format_number(f_a)
+        return {
+            "latex": f"f({a_latex}) = {fa_sub} = {fa_str}",
+            "method_label": "Substitusi cabang kanan",
+            "explanation": "",
+        }
+
+    if sp is not None and isinstance(right_tree.body, ast.BinOp) and isinstance(right_tree.body.op, ast.Div):
+        try:
+            x_sym = sp.Symbol("x", real=True)
+            a_sym = _ast_to_sympy(a_ast, x_sym)
+            num_sym, den_sym, _, _, sub_num, sub_den = _extract_num_den(
+                right_tree, a_ast, x_sym
+            )
+            _, num_val = _sympy_eval_at(num_sym, x_sym, a_sym, a_val)
+            _, den_val = _sympy_eval_at(den_sym, x_sym, a_sym, a_val)
+            if num_val is not None and den_val is not None and abs(den_val) < 1e-9:
+                num_str = "0" if abs(num_val) < 1e-9 else format_number(num_val)
+                return {
+                    "latex": (
+                        rf"f({a_latex}) = \frac{{{sub_num}}}{{{sub_den}}} "
+                        rf"= \frac{{{num_str}}}{{0}} \;\text{{(Tak terdefinisi)}}"
+                    ),
+                    "method_label": "Tak terdefinisi",
+                    "explanation": "Pembagian dengan nol saat substitusi ke cabang kanan sehingga f(a) tidak terdefinisi.",
+                }
+        except Exception:
+            pass
+
+    return {
+        "latex": rf"f({a_latex}) = {fa_sub} \;\text{{(Tak terdefinisi)}}",
+        "method_label": "Tak terdefinisi",
+        "explanation": "Nilai f(a) tidak terdefinisi pada domain bilangan real.",
+    }
+
+
+def _limit_target_latex(expr: Any) -> str:
+    assert sp is not None
+    num_s, den_s = sp.fraction(expr)
+    if den_s != 1:
+        return _sympy_to_latex(expr)
+    latex_s = _sympy_to_latex(expr)
+    if isinstance(expr, sp.Add):
+        return rf"\left({latex_s}\right)"
+    return latex_s
+
+
+def _build_limit_step_details(
+    func_tree: ast.Expression,
+    func_latex: str,
+    a_ast: ast.Expression,
+    a_val: float,
+    a_latex: str,
+    side: str,
+    limit_val: float | None,
+) -> dict[str, Any]:
+    """Build step-by-step LaTeX (substitusi, pemfaktoran, kali sekawan, c/0, or L'Hopital)."""
+    arrow = "^-" if side == "left" else "^+"
+    lim_prefix = rf"\lim_{{x \to {a_latex}{arrow}}}"
+    func_wrapped = (
+        func_latex
+        if isinstance(func_tree.body, ast.BinOp) and isinstance(func_tree.body.op, ast.Div)
+        else rf"\left({func_latex}\right)"
+    )
+
+    direct = eval_function_safe(func_tree, a_val)
+    if (
+        direct is not None
+        and limit_val is not None
+        and math.isclose(direct, limit_val, rel_tol=1e-6, abs_tol=1e-6)
+    ):
+        sub_latex = _substitute_ast_to_latex(func_tree, a_ast)
+        return {
+            "latex": f"{lim_prefix} {func_wrapped} = {sub_latex} = {format_number(limit_val)}",
+            "method_label": "Substitusi langsung",
+            "explanation": "",
+            "refined_limit": normalize_zero(direct),
+        }
+
+    sign = -1.0 if side == "left" else 1.0
+    side_sample = eval_function_safe(func_tree, a_val + sign * 1e-4)
+    if side_sample is None and limit_val is None:
+        return {
+            "latex": rf"{lim_prefix} {func_wrapped} \;\text{{(Tidak ada)}}",
+            "method_label": "Limit tidak ada",
+            "explanation": "Fungsi tidak terdefinisi pada bilangan real di sisi pendekatan x = a.",
+            "refined_limit": None,
+        }
+
+    if sp is not None:
+        try:
+            x_sym = sp.Symbol("x", real=True)
+            a_sym = _ast_to_sympy(a_ast, x_sym)
+            num_sym, den_sym, orig_num, orig_den, sub_num, sub_den = _extract_num_den(
+                func_tree, a_ast, x_sym
+            )
+
+            if den_sym != 1:
+                _, num_at_a = _sympy_eval_at(num_sym, x_sym, a_sym, a_val)
+                _, den_at_a = _sympy_eval_at(den_sym, x_sym, a_sym, a_val)
+
+                # Subkasus 1: Bentuk c / 0 (c != 0) -> asimtot tegak / limit tidak ada
+                if (
+                    num_at_a is not None
+                    and den_at_a is not None
+                    and abs(den_at_a) < 1e-9
+                    and abs(num_at_a) >= 1e-9
+                ):
+                    lines = [
+                        rf"{lim_prefix} \frac{{{orig_num}}}{{{orig_den}}} &\xrightarrow{{\text{{cek}}}} \frac{{{sub_num}}}{{{sub_den}}} = \frac{{{format_number(num_at_a)}}}{{0}}",
+                        r"&\implies \text{Limit tidak ada (penyebut nol)}",
+                    ]
+                    return {
+                        "latex": "\\begin{aligned}\n" + " \\\\\n".join(lines) + "\n\\end{aligned}",
+                        "method_label": "Asimtot tegak",
+                        "explanation": "Substitusi menghasilkan bentuk c/0 dengan penyebut nol sehingga limit tidak ada.",
+                        "refined_limit": None,
+                    }
+
+                # Subkasus 2: Bentuk Tak Tentu 0 / 0
+                if (
+                    num_at_a is not None
+                    and den_at_a is not None
+                    and abs(num_at_a) < 1e-9
+                    and abs(den_at_a) < 1e-9
+                ):
+                    rad_num = _extract_sqrt_binomial(num_sym, x_sym, a_sym)
+                    rad_den = _extract_sqrt_binomial(den_sym, x_sym, a_sym)
+
+                    # METODE A: Kali Sekawan (plus pemfaktoran lanjutan jika ada)
+                    if rad_num is not None or rad_den is not None:
+                        lines = [
+                            rf"{lim_prefix} \frac{{{orig_num}}}{{{orig_den}}} &\xrightarrow{{\text{{substitusi}}}} \frac{{{sub_num}}}{{{sub_den}}} = \frac{{0}}{{0}} \;\text{{(bentuk tak tentu)}}"
+                        ]
+
+                        conj_factors: list[str] = []
+                        if rad_num is not None:
+                            conj_n_latex = _sympy_to_latex(rad_num[3])
+                            conj_factors.append(rf"\frac{{{conj_n_latex}}}{{{conj_n_latex}}}")
+                        if rad_den is not None:
+                            conj_d_latex = _sympy_to_latex(rad_den[3])
+                            conj_factors.append(rf"\frac{{{conj_d_latex}}}{{{conj_d_latex}}}")
+
+                        lines.append(
+                            rf"&= {lim_prefix} \frac{{{orig_num}}}{{{orig_den}}} \cdot "
+                            + r" \cdot ".join(conj_factors)
+                        )
+
+                        if rad_num is not None and rad_den is not None:
+                            poly_num = rad_num[4]
+                            poly_den = rad_den[4]
+                            extra_num = rad_den[3]
+                            extra_den = rad_num[3]
+                        elif rad_num is not None:
+                            poly_num = rad_num[4]
+                            poly_den = den_sym
+                            extra_num = sp.Integer(1)
+                            extra_den = rad_num[3]
+                        else:
+                            assert rad_den is not None
+                            poly_num = num_sym
+                            poly_den = rad_den[4]
+                            extra_num = rad_den[3]
+                            extra_den = sp.Integer(1)
+
+                        num_step3 = _format_product_latex(poly_num, extra_num)
+                        den_step3 = _format_product_latex(poly_den, extra_den)
+                        lines.append(rf"&= {lim_prefix} \frac{{{num_step3}}}{{{den_step3}}}")
+
+                        f_num = _factor_expr(poly_num, x_sym, a_sym)
+                        f_den = _factor_expr(poly_den, x_sym, a_sym)
+                        used_factoring = False
+                        if f_num != poly_num or f_den != poly_den:
+                            used_factoring = True
+                            num_step3b = _format_product_latex(f_num, extra_num)
+                            den_step3b = _format_product_latex(f_den, extra_den)
+                            lines.append(rf"&= {lim_prefix} \frac{{{num_step3b}}}{{{den_step3b}}}")
+
+                        red_num, red_den = sp.fraction(sp.cancel(f_num / f_den))
+                        simp_num = (
+                            red_num
+                            if extra_num == 1
+                            else (extra_num if red_num == 1 else red_num * extra_num)
+                        )
+                        simp_den = (
+                            red_den
+                            if extra_den == 1
+                            else (extra_den if red_den == 1 else red_den * extra_den)
+                        )
+                        simplified = simp_num / simp_den
+
+                        simp_num_latex = _format_product_latex(red_num, extra_num)
+                        simp_den_latex = _format_product_latex(red_den, extra_den)
+                        if simp_den == 1:
+                            simp_target_latex = _limit_target_latex(simp_num)
+                        else:
+                            simp_target_latex = rf"\frac{{{simp_num_latex}}}{{{simp_den_latex}}}"
+
+                        exact_s_num, s_num_val = _sympy_eval_at(simp_num, x_sym, a_sym, a_val)
+                        exact_s_den, s_den_val = _sympy_eval_at(simp_den, x_sym, a_sym, a_val)
+                        if (
+                            s_num_val is not None
+                            and s_den_val is not None
+                            and abs(s_den_val) < 1e-9
+                            and abs(s_num_val) >= 1e-9
+                        ):
+                            lines.append(rf"&= {lim_prefix} {simp_target_latex}")
+                            lines.append(
+                                rf"&\xrightarrow{{\text{{substitusi}}}} \frac{{{format_number(s_num_val)}}}{{0}} \implies \text{{Limit tidak ada}}"
+                            )
+                            return {
+                                "latex": "\\begin{aligned}\n" + " \\\\\n".join(lines) + "\n\\end{aligned}",
+                                "method_label": "Kali sekawan & Pemfaktoran" if used_factoring else "Kali sekawan",
+                                "explanation": "Setelah dikalikan sekawan, penyebut masih bernilai nol sehingga limit tidak ada.",
+                                "refined_limit": None,
+                            }
+
+                        exact_val, num_val = _sympy_eval_at(simplified, x_sym, a_sym, a_val)
+                        if num_val is not None:
+                            if x_sym in simplified.free_symbols:
+                                lines.append(rf"&= {lim_prefix} {simp_target_latex}")
+                                if simp_den == 1:
+                                    sub_simp = _substitute_sympy_to_latex(simp_num, x_sym, a_ast, a_sym)
+                                else:
+                                    sub_simp = rf"\frac{{{_substitute_sympy_to_latex(simp_num, x_sym, a_ast, a_sym)}}}{{{_substitute_sympy_to_latex(simp_den, x_sym, a_ast, a_sym)}}}"
+                                final_latex = _format_exact_and_decimal_latex(exact_val, num_val)
+                                lines.append(f"&= {sub_simp} = {final_latex}")
+                            else:
+                                final_latex = _format_exact_and_decimal_latex(exact_val, num_val)
+                                lines.append(rf"&= {lim_prefix} {simp_target_latex} = {final_latex}")
+
+                            method = (
+                                "Kali sekawan & Pemfaktoran"
+                                if used_factoring
+                                else "Kali sekawan"
+                            )
+                            expl = (
+                                "Bentuk tak tentu 0/0 dirasionalkan dengan perkalian sekawan lalu difaktorkan dan dicoret faktor pembuat nolnya."
+                                if used_factoring
+                                else "Bentuk tak tentu 0/0 dirasionalkan dengan mengalikan bentuk sekawan agar faktor pembuat nol dapat dicoret."
+                            )
+                            return {
+                                "latex": "\\begin{aligned}\n" + " \\\\\n".join(lines) + "\n\\end{aligned}",
+                                "method_label": method,
+                                "explanation": expl,
+                                "refined_limit": normalize_zero(num_val),
+                            }
+
+                    # METODE B: Pemfaktoran
+                    f_num = _factor_expr(num_sym, x_sym, a_sym)
+                    f_den = _factor_expr(den_sym, x_sym, a_sym)
+                    try:
+                        red_num, red_den = sp.fraction(sp.cancel(f_num / f_den))
+                    except Exception:
+                        red_num, red_den = sp.fraction(sp.simplify(f_num / f_den))
+
+                    # Jika cancel belum mencoret faktor irasional ketika a irasional, pakai simplify
+                    _, rem_den_val = _sympy_eval_at(red_den, x_sym, a_sym, a_val)
+                    _, rem_num_val = _sympy_eval_at(red_num, x_sym, a_sym, a_val)
+                    if (
+                        rem_num_val is not None
+                        and rem_den_val is not None
+                        and abs(rem_num_val) < 1e-9
+                        and abs(rem_den_val) < 1e-9
+                    ):
+                        red_num, red_den = sp.fraction(sp.simplify(f_num / f_den))
+                        _, rem_den_val = _sympy_eval_at(red_den, x_sym, a_sym, a_val)
+                        _, rem_num_val = _sympy_eval_at(red_num, x_sym, a_sym, a_val)
+
+                    reduced_changed = (red_num != num_sym or red_den != den_sym) and not (
+                        rem_num_val is not None
+                        and rem_den_val is not None
+                        and abs(rem_num_val) < 1e-9
+                        and abs(rem_den_val) < 1e-9
+                    )
+                    if reduced_changed:
+                        lines = [
+                            rf"{lim_prefix} \frac{{{orig_num}}}{{{orig_den}}} &\xrightarrow{{\text{{substitusi}}}} \frac{{{sub_num}}}{{{sub_den}}} = \frac{{0}}{{0}} \;\text{{(bentuk tak tentu)}}",
+                            rf"&= {lim_prefix} \frac{{{_sympy_to_latex(f_num)}}}{{{_sympy_to_latex(f_den)}}}",
+                        ]
+                        simplified = red_num / red_den
+                        simp_target_latex = _limit_target_latex(simplified)
+
+                        if (
+                            rem_num_val is not None
+                            and rem_den_val is not None
+                            and abs(rem_den_val) < 1e-9
+                            and abs(rem_num_val) >= 1e-9
+                        ):
+                            lines.append(rf"&= {lim_prefix} {simp_target_latex}")
+                            lines.append(
+                                rf"&\xrightarrow{{\text{{substitusi}}}} \frac{{{format_number(rem_num_val)}}}{{0}} \implies \text{{Limit tidak ada}}"
+                            )
+                            return {
+                                "latex": "\\begin{aligned}\n" + " \\\\\n".join(lines) + "\n\\end{aligned}",
+                                "method_label": "Pemfaktoran",
+                                "explanation": "Setelah difaktorkan dan disederhanakan, penyebut masih bernilai nol sehingga limit tidak ada.",
+                                "refined_limit": None,
+                            }
+
+                        exact_val, num_val = _sympy_eval_at(simplified, x_sym, a_sym, a_val)
+                        if num_val is not None:
+                            if x_sym in simplified.free_symbols:
+                                lines.append(rf"&= {lim_prefix} {simp_target_latex}")
+                                sub_simp = _substitute_sympy_to_latex(simplified, x_sym, a_ast, a_sym)
+                                final_latex = _format_exact_and_decimal_latex(exact_val, num_val)
+                                lines.append(f"&= {sub_simp} = {final_latex}")
+                            else:
+                                final_latex = _format_exact_and_decimal_latex(exact_val, num_val)
+                                lines.append(rf"&= {lim_prefix} {simp_target_latex} = {final_latex}")
+
+                            return {
+                                "latex": "\\begin{aligned}\n" + " \\\\\n".join(lines) + "\n\\end{aligned}",
+                                "method_label": "Pemfaktoran",
+                                "explanation": "Bentuk tak tentu 0/0 diselesaikan dengan memfaktorkan pembilang/penyebut lalu mencoret faktor pembuat nol.",
+                                "refined_limit": normalize_zero(num_val),
+                            }
+
+                    # METODE C1: Penyederhanaan nilai mutlak satu sisi (misal |x - a| / (x - a))
+                    res_num, ch_n = _resolve_abs_for_side(num_sym, x_sym, a_val, side)
+                    res_den, ch_d = _resolve_abs_for_side(den_sym, x_sym, a_val, side)
+                    if ch_n or ch_d:
+                        canceled = sp.cancel(res_num / res_den)
+                        exact_val, num_val = _sympy_eval_at(canceled, x_sym, a_sym, a_val)
+                        if num_val is not None:
+                            lines = [
+                                rf"{lim_prefix} \frac{{{orig_num}}}{{{orig_den}}} &\xrightarrow{{\text{{substitusi}}}} \frac{{{sub_num}}}{{{sub_den}}} = \frac{{0}}{{0}} \;\text{{(bentuk tak tentu)}}",
+                                rf"&= {lim_prefix} \frac{{{_sympy_to_latex(res_num)}}}{{{_sympy_to_latex(res_den)}}}",
+                            ]
+                            simp_target_latex = _limit_target_latex(canceled)
+                            final_latex = _format_exact_and_decimal_latex(exact_val, num_val)
+                            if x_sym in canceled.free_symbols:
+                                lines.append(rf"&= {lim_prefix} {simp_target_latex}")
+                                sub_simp = _substitute_sympy_to_latex(canceled, x_sym, a_ast, a_sym)
+                                lines.append(f"&= {sub_simp} = {final_latex}")
+                            else:
+                                lines.append(rf"&= {lim_prefix} {simp_target_latex} = {final_latex}")
+                            side_note = "kiri" if side == "left" else "kanan"
+                            return {
+                                "latex": "\\begin{aligned}\n" + " \\\\\n".join(lines) + "\n\\end{aligned}",
+                                "method_label": "Definisi nilai mutlak",
+                                "explanation": f"Nilai mutlak dibuka sesuai tanda pada sisi {side_note} lalu faktor yang sama dicoret.",
+                                "refined_limit": normalize_zero(num_val),
+                            }
+
+                    # METODE C2: Aturan L'Hopital untuk bentuk 0/0 transenden (sin, exp, akar pangkat > 2)
+                    try:
+                        d_num = sp.diff(num_sym, x_sym)
+                        d_den = sp.diff(den_sym, x_sym)
+                        _, dd_val = _sympy_eval_at(d_den, x_sym, a_sym, a_val)
+                        if dd_val is not None and abs(dd_val) >= 1e-9:
+                            lhop_expr = d_num / d_den
+                            exact_val, num_val = _sympy_eval_at(lhop_expr, x_sym, a_sym, a_val)
+                            if num_val is not None:
+                                final_latex = _format_exact_and_decimal_latex(exact_val, num_val)
+                                sub_lhop = rf"\frac{{{_substitute_sympy_to_latex(d_num, x_sym, a_ast, a_sym)}}}{{{_substitute_sympy_to_latex(d_den, x_sym, a_ast, a_sym)}}}"
+                                lines = [
+                                    rf"{lim_prefix} \frac{{{orig_num}}}{{{orig_den}}} &\xrightarrow{{\text{{substitusi}}}} \frac{{{sub_num}}}{{{sub_den}}} = \frac{{0}}{{0}} \;\text{{(bentuk tak tentu)}}",
+                                    rf"&\xrightarrow{{\text{{L'H\^opital}}}} {lim_prefix} \frac{{{_sympy_to_latex(d_num)}}}{{{_sympy_to_latex(d_den)}}}",
+                                    f"&= {sub_lhop} = {final_latex}",
+                                ]
+                                return {
+                                    "latex": "\\begin{aligned}\n" + " \\\\\n".join(lines) + "\n\\end{aligned}",
+                                    "method_label": "Aturan L'Hôpital",
+                                    "explanation": "Bentuk tak tentu 0/0 non-polinomial diselesaikan dengan menurunkan pembilang dan penyebut.",
+                                    "refined_limit": normalize_zero(num_val),
+                                }
+                    except Exception:
+                        pass
+
+                    # METODE C3: Fallback aman untuk bentuk 0/0
+                    if limit_val is not None:
+                        lines = [
+                            rf"{lim_prefix} \frac{{{orig_num}}}{{{orig_den}}} &\xrightarrow{{\text{{substitusi}}}} \frac{{{sub_num}}}{{{sub_den}}} = \frac{{0}}{{0}} \;\text{{(bentuk tak tentu)}}",
+                            rf"&\xrightarrow{{\text{{pendekatan satu sisi}}}} {format_number(limit_val)}",
+                        ]
+                        return {
+                            "latex": "\\begin{aligned}\n" + " \\\\\n".join(lines) + "\n\\end{aligned}",
+                            "method_label": "Pendekatan limit satu sisi",
+                            "explanation": "Substitusi awal berbentuk 0/0; nilai limit diperoleh dari pendekatan satu sisi di sekitar x = a.",
+                            "refined_limit": limit_val,
+                        }
+        except Exception:
+            pass
+
+    if limit_val is not None:
+        return {
+            "latex": f"{lim_prefix} {func_wrapped} = {format_number(limit_val)}",
+            "method_label": "Pendekatan limit satu sisi",
+            "explanation": "Evaluasi langsung di x = a tidak terdefinisi; nilai limit diperoleh dari pendekatan satu sisi.",
+            "refined_limit": limit_val,
+        }
+    return {
+        "latex": rf"{lim_prefix} {func_wrapped} \;\text{{(Tidak ada)}}",
+        "method_label": "Limit tidak ada",
+        "explanation": "Limit satu sisi di x = a tidak ada atau tidak terdefinisi pada domain real.",
+        "refined_limit": None,
+    }
+
+
 def analyze_piecewise(
     left_raw: str, right_raw: str, a_raw: str
 ) -> tuple[ContinuityResult | None, dict[str, ParsedParam]]:
@@ -1322,8 +2055,50 @@ def analyze_piecewise(
     a_latex = a_parsed.display_latex
 
     f_a = eval_function_safe(right_parsed.ast_tree, a_val)
-    left_limit = compute_one_sided_limit(left_parsed.ast_tree, a_val, "left")
-    right_limit = compute_one_sided_limit(right_parsed.ast_tree, a_val, "right")
+    left_limit_num = compute_one_sided_limit(left_parsed.ast_tree, a_val, "left")
+    right_limit_num = compute_one_sided_limit(right_parsed.ast_tree, a_val, "right")
+
+    left_latex = left_parsed.display_latex
+    right_latex = right_parsed.display_latex
+    left_plain = left_parsed.display_text
+    right_plain = right_parsed.display_text
+
+    fa_details = _build_fa_step_details(
+        right_parsed.ast_tree,
+        a_parsed.ast_tree,
+        a_val,
+        a_latex,
+        f_a,
+    )
+    left_details = _build_limit_step_details(
+        left_parsed.ast_tree,
+        left_latex,
+        a_parsed.ast_tree,
+        a_val,
+        a_latex,
+        "left",
+        left_limit_num,
+    )
+    right_details = _build_limit_step_details(
+        right_parsed.ast_tree,
+        right_latex,
+        a_parsed.ast_tree,
+        a_val,
+        a_latex,
+        "right",
+        right_limit_num,
+    )
+
+    left_limit = (
+        left_details["refined_limit"]
+        if left_details["method_label"] != "Limit tidak ada"
+        else None
+    )
+    right_limit = (
+        right_details["refined_limit"]
+        if right_details["method_label"] != "Limit tidak ada"
+        else None
+    )
 
     is_defined = f_a is not None
     limits_equal = (
@@ -1379,11 +2154,6 @@ def analyze_piecewise(
             f"Limit di x = {a_disp} bernilai {left_str}, tetapi tidak sama dengan f({a_disp}) = {fa_str}."
         )
 
-    left_latex = left_parsed.display_latex
-    right_latex = right_parsed.display_latex
-    left_plain = left_parsed.display_text
-    right_plain = right_parsed.display_text
-
     piecewise_latex = (
         f"f(x) = \\begin{{cases}} {left_latex} & \\text{{jika }} x < {a_latex} \\\\ "
         f"{right_latex} & \\text{{jika }} x \\ge {a_latex} \\end{{cases}}"
@@ -1393,21 +2163,9 @@ def analyze_piecewise(
         f"\\;\\;\\big|\\;\\;{right_latex}\\;\\;(x \\ge {a_latex})"
     )
 
-    fa_sub = _substitute_ast_to_latex(right_parsed.ast_tree, a_parsed.ast_tree)
-    left_sub = _substitute_ast_to_latex(left_parsed.ast_tree, a_parsed.ast_tree)
-    right_sub = fa_sub
-
-    step_fa = f"f({a_latex}) = {fa_sub} = {fa_str}" if f_a is not None else f"f({a_latex}) = {fa_sub} \\;\\text{{(Tak terdefinisi)}}"
-    step_left = (
-        f"\\lim_{{x \\to {a_latex}^-}} ({left_latex}) = {left_sub} = {left_str}"
-        if left_limit is not None
-        else f"\\lim_{{x \\to {a_latex}^-}} ({left_latex}) \\;\\text{{(Tidak ada)}}"
-    )
-    step_right = (
-        f"\\lim_{{x \\to {a_latex}^+}} ({right_latex}) = {right_sub} = {right_str}"
-        if right_limit is not None
-        else f"\\lim_{{x \\to {a_latex}^+}} ({right_latex}) \\;\\text{{(Tidak ada)}}"
-    )
+    step_fa = fa_details["latex"]
+    step_left = left_details["latex"]
+    step_right = right_details["latex"]
 
     if is_continuous:
         step_check = (
@@ -1428,6 +2186,8 @@ def analyze_piecewise(
         {
             "title": f"1. Nilai Fungsi f({a_disp})",
             "rule_note": f"Cabang kanan (x ≥ {a_disp})",
+            "method_label": fa_details["method_label"],
+            "explanation": fa_details["explanation"],
             "latex": step_fa,
             "result_formatted": fa_str,
             "branch": "right",
@@ -1435,6 +2195,8 @@ def analyze_piecewise(
         {
             "title": f"2. Limit Kiri (x → {a_disp}⁻)",
             "rule_note": f"Cabang kiri (x < {a_disp})",
+            "method_label": left_details["method_label"],
+            "explanation": left_details["explanation"],
             "latex": step_left,
             "result_formatted": left_str,
             "branch": "left",
@@ -1442,6 +2204,8 @@ def analyze_piecewise(
         {
             "title": f"3. Limit Kanan (x → {a_disp}⁺)",
             "rule_note": f"Cabang kanan (x ≥ {a_disp})",
+            "method_label": right_details["method_label"],
+            "explanation": right_details["explanation"],
             "latex": step_right,
             "result_formatted": right_str,
             "branch": "right",

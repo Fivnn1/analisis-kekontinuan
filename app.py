@@ -758,18 +758,41 @@ def _render_steps_card(result: ContinuityResult) -> None:
         st.html(
             f"""
             <h2 class="card-heading">Langkah Perhitungan Nilai Fungsi dan Limit Satu Sisi</h2>
-            <p class="card-sub">Substitusi nilai <i>x</i> = <span class="font-mono-num" style="font-weight:600;color:var(--text-primary);">{a_str}</span> pada masing-masing aturan cabang.</p>
+            <p class="card-sub">Evaluasi nilai fungsi dan limit satu sisi di <i>x</i> = <span class="font-mono-num" style="font-weight:600;color:var(--text-primary);">{a_str}</span> (otomatis memakai pemfaktoran atau kali sekawan untuk bentuk tak tentu 0/0).</p>
             """
         )
         for idx, item in enumerate(result.step_items):
             color_var = "var(--branch-left)" if item["branch"] == "left" else "var(--branch-right)"
+            method_label = item.get("method_label", "")
+            explanation = item.get("explanation", "")
+            is_algebraic_method = method_label in {
+                "Pemfaktoran",
+                "Kali sekawan",
+                "Kali sekawan & Pemfaktoran",
+                "Aturan L'Hôpital",
+                "Definisi nilai mutlak",
+            }
+            method_badge_html = (
+                f'<span class="step-method-badge{" step-method-algebraic" if is_algebraic_method else ""}">{html.escape(method_label)}</span>'
+                if method_label
+                else ""
+            )
+            explanation_html = (
+                f'<div class="step-method-note">{html.escape(explanation)}</div>'
+                if explanation
+                else ""
+            )
             with st.container(key=f"step_box_{idx}"):
                 st.html(
                     f"""
                     <div class="step-item-head">
                       <span class="step-item-title">{html.escape(item['title'])}</span>
-                      <span class="step-rule-badge">{html.escape(item['rule_note'])}</span>
+                      <div class="step-badges-group">
+                        {method_badge_html}
+                        <span class="step-rule-badge">{html.escape(item['rule_note'])}</span>
+                      </div>
                     </div>
+                    {explanation_html}
                     """
                 )
                 with st.container(key=f"step_latex_{idx}"):

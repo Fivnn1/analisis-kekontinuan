@@ -199,5 +199,107 @@ class TestApproachTableAndHelpers(unittest.TestCase):
         self.assertIn("Laporan Kekontinuan Fungsi Potongan", export_report_txt(res))
 
 
+class TestIndeterminateLimitSteps(unittest.TestCase):
+    """Verify factoring, conjugate multiplication, c/0 asymptotes, and step formatting."""
+
+    def test_factoring_basic_hole(self) -> None:
+        res, _ = analyze_piecewise("(x^2 - 4)/(x - 2)", "4", "2")
+        assert res is not None
+        self.assertTrue(res.is_continuous)
+        self.assertEqual(res.left_limit, 4.0)
+        left_step = res.step_items[1]
+        self.assertEqual(left_step["method_label"], "Pemfaktoran")
+        self.assertIn(r"\frac{0}{0}", left_step["latex"])
+        self.assertIn(r"\left(x - 2\right)", left_step["latex"])
+        self.assertIn(r"\left(x + 2\right)", left_step["latex"])
+        self.assertNotIn(r"\frac{2^{2} - 4}{2 - 2} = 4", left_step["latex"])
+
+    def test_factoring_quadratic_cubic_and_den_quadratic(self) -> None:
+        cases = [
+            ("(x^2 - 5x + 6)/(x - 2)", "2", -1.0),
+            ("(x^3 - 8)/(x - 2)", "2", 12.0),
+            ("(x^2 + x - 6)/(x^2 - 4)", "2", 1.25),
+            ("(x - 3)/(x^2 - 9)", "3", 1.0 / 6.0),
+        ]
+        for expr, a_str, expected in cases:
+            with self.subTest(expr=expr):
+                res, _ = analyze_piecewise(expr, "0", a_str)
+                assert res is not None
+                self.assertIsNotNone(res.left_limit)
+                assert res.left_limit is not None
+                self.assertTrue(math.isclose(res.left_limit, expected, rel_tol=1e-9, abs_tol=1e-9))
+                self.assertEqual(res.step_items[1]["method_label"], "Pemfaktoran")
+                self.assertIn(r"\frac{0}{0}", res.step_items[1]["latex"])
+
+    def test_conjugate_numerator(self) -> None:
+        res, _ = analyze_piecewise("(√(x + 2) - 2)/(x - 2)", "0.25", "2")
+        assert res is not None
+        self.assertTrue(res.is_continuous)
+        self.assertEqual(res.left_limit, 0.25)
+        left_step = res.step_items[1]
+        self.assertEqual(left_step["method_label"], "Kali sekawan")
+        self.assertIn(r"\frac{0}{0}", left_step["latex"])
+        self.assertIn(r"\sqrt{x + 2} + 2", left_step["latex"])
+
+        res2, _ = analyze_piecewise("(√x - 2)/(x - 4)", "0.25", "4")
+        assert res2 is not None
+        self.assertEqual(res2.left_limit, 0.25)
+        self.assertEqual(res2.step_items[1]["method_label"], "Kali sekawan")
+
+        res3, _ = analyze_piecewise("(√(x + 5) - √(2x + 3))/(x - 2)", "0", "2")
+        assert res3 is not None
+        assert res3.left_limit is not None
+        self.assertTrue(math.isclose(res3.left_limit, -1.0 / (2.0 * math.sqrt(7.0)), rel_tol=1e-9))
+        self.assertEqual(res3.step_items[1]["method_label"], "Kali sekawan")
+
+    def test_conjugate_denominator(self) -> None:
+        res, _ = analyze_piecewise("(x - 2)/(√(x + 2) - 2)", "4", "2")
+        assert res is not None
+        self.assertTrue(res.is_continuous)
+        self.assertEqual(res.left_limit, 4.0)
+        self.assertEqual(res.step_items[1]["method_label"], "Kali sekawan")
+        self.assertIn(r"\sqrt{x + 2} + 2", res.step_items[1]["latex"])
+
+    def test_conjugate_plus_factoring(self) -> None:
+        res, _ = analyze_piecewise("(√(x + 2) - 2)/(x^2 - 4)", "0.0625", "2")
+        assert res is not None
+        self.assertTrue(res.is_continuous)
+        self.assertEqual(res.left_limit, 0.0625)
+        left_step = res.step_items[1]
+        self.assertEqual(left_step["method_label"], "Kali sekawan & Pemfaktoran")
+        self.assertIn(r"\left(x - 2\right) \left(x + 2\right)", left_step["latex"])
+
+    def test_double_conjugate(self) -> None:
+        res, _ = analyze_piecewise("(√(x + 2) - 2)/(√(x + 7) - 3)", "1.5", "2")
+        assert res is not None
+        self.assertTrue(res.is_continuous)
+        self.assertEqual(res.left_limit, 1.5)
+        left_step = res.step_items[1]
+        self.assertEqual(left_step["method_label"], "Kali sekawan")
+        self.assertIn(r"\sqrt{x + 2} + 2", left_step["latex"])
+        self.assertIn(r"\sqrt{x + 7} + 3", left_step["latex"])
+
+    def test_right_branch_hole_and_asymptote(self) -> None:
+        res_hole, _ = analyze_piecewise("4", "(x^2 - 4)/(x - 2)", "2")
+        assert res_hole is not None
+        self.assertIsNone(res_hole.f_a)
+        self.assertEqual(res_hole.right_limit, 4.0)
+        self.assertFalse(res_hole.is_continuous)
+        self.assertEqual(res_hole.step_items[0]["method_label"], "Tak terdefinisi")
+        self.assertEqual(res_hole.step_items[2]["method_label"], "Pemfaktoran")
+
+        res_asym, _ = analyze_piecewise("1/(x - 2)", "5", "2")
+        assert res_asym is not None
+        self.assertIsNone(res_asym.left_limit)
+        self.assertEqual(res_asym.step_items[1]["method_label"], "Asimtot tegak")
+        self.assertIn(r"\frac{1}{0}", res_asym.step_items[1]["latex"])
+
+    def test_normal_function_keeps_direct_substitution(self) -> None:
+        res, _ = analyze_piecewise("x + 1", "x^2 - 1", "2")
+        assert res is not None
+        self.assertEqual(res.step_items[1]["method_label"], "Substitusi langsung")
+        self.assertEqual(res.step_items[2]["method_label"], "Substitusi langsung")
+
+
 if __name__ == "__main__":
     unittest.main()
